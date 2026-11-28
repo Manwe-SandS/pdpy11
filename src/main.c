@@ -4,7 +4,7 @@
 #include "comp.h"
 #include "cond.h"
 
-#define VERSION "2.1.1"
+#define VERSION "2.2.0"
 
 static const char *USAGE =
     "usage: pdpy11 [-h] [-o outfile] [--implicit-bin] [--bin|--raw|--sav|--wav|--turbo-wav]\n              [--link N] [--play|--play-turbo] [--lst] [--charset encoding]\n"
@@ -425,10 +425,14 @@ int main(int argc, char **argv) {
             fputs("No listing file was generated because no output file was specified\n", stderr);
         } else {
             char *lst = astrdup(emitted_path);
-            size_t l = strlen(lst), fl = strlen(lst_fmt);
-            if (l > fl + 1 && lst[l - fl - 1] == '.' && strcmp(lst + l - fl, lst_fmt) == 0) {
-                char *d = strrchr(lst, '.');
-                if (d) *d = 0;
+            /* The listing replaces the extension of the output file, whatever it is ("boot.bin" from make_raw,
+               "PROG.SAV", "NAME.BIN"): name.lst, never name.bin.lst. Python only strips an extension that is
+               spelled exactly like the format name. */
+            {
+                char *base = lst;
+                for (char *q = lst; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
+                char *d = strrchr(base, '.');
+                if (d && d != base) *d = 0;
             }
             lst = afmt("%s.lst", lst);
             if (strcmp(lst, "-.lst") == 0) lst = astrdup("listing.lst");

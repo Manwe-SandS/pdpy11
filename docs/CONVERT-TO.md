@@ -13,14 +13,14 @@ Typical uses:
 * move a PDPy11 program to Turbo8.
 
 ```
-convert-to [--from=pdpy11|turbo|micro11] pdpy11|turbo  file
+convert-to [--from=pdpy11|turbo|micro11|macro11] pdpy11|turbo  file
 ```
 
 | Argument | Meaning |
 |---|---|
 | `pdpy11` or `turbo` (any case) | the dialect to **produce** |
 | `file` | the source to convert |
-| `--from=…` | the dialect the source was **written for**; it decides how operator precedence is converted (see [Operators](#operators)). Default: the opposite of the target. `--from=micro11` also switches on the [Micro-11 rules](#micro-11-sources) |
+| `--from=…` | the dialect the source was **written for**; it decides how operator precedence is converted (see [Operators](#operators)). Default: the opposite of the target. `--from=micro11` also switches on the [Micro-11 rules](#micro-11-sources), `--from=macro11` the [MACRO-11 rules](#macro-11-sources) |
 
 The result is saved next to the source with the dialect appended to the whole name: `prog.mac` → `prog.mac.pdpy11`
 (or `prog.mac.turbo`). The original is never changed. Exit status: `0` success, `1` the source cannot be converted
@@ -172,6 +172,37 @@ mean register-deferred addressing.
   `NAME_2`, the third `NAME_3`, and references below it use the newest name (with a comment). References above keep
   the earlier name;
 * **character constants** `'AJ'` (two characters closed by a quote) → `"AJ`, and `'Y'` → `'Y`.
+
+## MACRO-11 sources
+
+`--from=macro11` converts sources written for MACRO-11 (RT-11 MACRO and compatible assemblers). All binary operators are one
+level there, evaluated left to right; the converter groups mixed expressions so that the value does not change. In addition:
+
+* **conditions and macros.** `.IF EQ,expr` (with a comma), `.MACRO NAME,args` and `.IRP` / `.IRPC` / `.REPT` blocks closed
+  with `.ENDM` are accepted (the comma after the condition is accepted in all modes);
+* **`.GLOBL a,b`** is removed. The names that are *defined* in the file become shared: a label gets `::`, a constant
+  `NAME=value` becomes `NAME==value`. Names that are only listed (imports) stay as they are, they are resolved by the
+  sharing in the other files;
+* **removed directives:** `.TITLE .ENABLE .ENABL .DSABL .IDENT .PAGE .ASECT .LIST .NLIST` (with a comment), `.SBTTL text` becomes
+  a comment;
+* **operands:** `'c` becomes `"c"` for every character (also a blank, a comma, a backslash, a double quote), `@R3` becomes
+  `(R3)`, `(4)+` becomes `(R4)+`;
+* **floating point:** `^F1.5` becomes the high word of the constant (octal), `.FLT4 x` becomes `.word w0, w1, w2, w3` with the
+  original literal in a comment. MACRO-11 keeps 18 significant digits of the literal and rounds the 56-bit mantissa to
+  nearest; with that rule 35 of the 36 constants of the Vilnius BASIC ROM come out bit for bit, one differs in the last bit;
+* **`.ASCII /text/<12>`:** the delimiter may be any character, including `/`; the text is written in double quotes;
+* **a data region at an absolute address.** `.=3000` followed only by labels with `.BLKW n`, `.BLKB n` and `.EVEN` (the RAM
+  variables of a program that lives in ROM) is replaced by constants, each `NAME == PREVIOUS+bytes.`; the next `.=expr`
+  becomes `.link expr`. A `.=` that is followed by anything else is left as it was;
+* **local labels:** `N$:` becomes `N:` and a reference becomes the bare number in a branch or `SOB` and `(N:)` everywhere else
+  (`MOV #1$,R0` -> `MOV #(1:),R0`); the scope is the same, up to the next ordinary label.
+
+A source that ends inside an open `.IF` (the Vilnius BASIC `BK.MAC` continues in `GRAF.MAC`) must be joined with its
+continuation before the conversion.
+
+```
+convert-to --from=macro11 pdpy11 prog.mac && pdpy11 prog.mac.pdpy11
+```
 
 ## Limitations
 

@@ -19,6 +19,10 @@ if cmp -s "$tmp/cc.bin" tests/golden/cond_basic.bin.expected; then echo "convert
 cp tests/convert/micro11.mac "$tmp/mm.mac"
 ./convert-to --from=micro11 pdpy11 "$tmp/mm.mac" 2>/dev/null && cp "$tmp/mm.mac.pdpy11" "$tmp/mc.mac" && ./pdpy11 --implicit-bin "$tmp/mc.mac" >/dev/null 2>&1
 if cmp -s "$tmp/mc.bin" tests/convert/micro11.bin.expected; then echo "convert-to micro11: ok"; else echo "convert-to micro11: FAIL"; rc=1; fi
+# MACRO-11 source: .IF EQ,x / .MACRO NAME,A / .IRP closed by .ENDM, .GLOBL, character constants, @R3, (4)+, floats, .ASCII /../, data region
+cp tests/convert/macro11.mac "$tmp/m1.mac"
+./convert-to --from=macro11 pdpy11 "$tmp/m1.mac" 2>/dev/null && cp "$tmp/m1.mac.pdpy11" "$tmp/m1c.mac" && ./pdpy11 --implicit-bin "$tmp/m1c.mac" >/dev/null 2>&1
+if cmp -s "$tmp/m1c.bin" tests/convert/macro11.bin.expected; then echo "convert-to macro11: ok"; else echo "convert-to macro11: FAIL"; rc=1; fi
 # .radix, "A:B:" label chains and Name:Label references: PDPy11 output builds the expected bytes, Turbo8 output has the numbers rewritten
 cp tests/convert/radix_labels.mac "$tmp/rl.mac"
 ./convert-to pdpy11 "$tmp/rl.mac" 2>/dev/null && cp "$tmp/rl.mac.pdpy11" "$tmp/rc.mac" && ./pdpy11 --implicit-bin "$tmp/rc.mac" >/dev/null 2>&1

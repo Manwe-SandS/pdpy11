@@ -122,20 +122,31 @@ size_t macro_define(const char *text, size_t len, size_t pos, const char **err, 
     if (p < len) p++;
     size_t body_start = p;
     int depth = 0;
+    int rep = 0;                                  /* open .irp / .irpc / .rept blocks (MACRO-11 closes them with .endm too) */
+    PVec fix = {0};                               /* offsets of the .endm words that close such blocks */
     while (p < len) {
         const char *nl = memchr(text + p, '\n', len - p);
         size_t le = nl ? (size_t)(nl - text) : len;
         char w[16];
         if (macro_line_word(text, p, le, w, sizeof w)) {
             if (strcmp(w, ".macro") == 0 || strcmp(w, "macro") == 0) depth++;
+            else if (strcmp(w, ".irp") == 0 || strcmp(w, ".irpc") == 0 || strcmp(w, ".rept") == 0) rep++;
+            else if (strcmp(w, ".endr") == 0) { if (rep > 0) rep--; }
             else if (strcmp(w, ".endm") == 0 || strcmp(w, "endm") == 0) {
-                if (depth == 0) {
-                    m->body = astrndup(text + body_start, p - body_start);
+                if (rep > 0) {                    /* it closes a repeat block: the stored body gets .endr */
+                    size_t q = p;
+                    while (q < le && text[q] != '.' && !(text[q] == 'e' || text[q] == 'E')) q++;
+                    if (q < le && text[q] == '.') pvec_push(&fix, (void *)(uintptr_t)(q - body_start));
+                    rep--;
+                } else if (depth == 0) {
+                    char *body = astrndup(text + body_start, p - body_start);
+                    for (size_t k = 0; k < fix.n; k++) memcpy(body + (uintptr_t)fix.a[k] + 4, "r", 1);   /* ".endm" -> ".endr" */
+                    m->body = body;
                     m->bl = p - body_start;
+                    free(fix.a);
                     *smap_slot(&g_macros, m->name, strlen(m->name), NULL) = m;
                     return le;
-                }
-                depth--;
+                } else depth--;
             }
         }
         p = nl ? le + 1 : len;

@@ -221,6 +221,7 @@ size_t cond_test(const char *t, size_t len, size_t pos, bool *result, const char
     if (p - ks == 0 || p - ks >= sizeof kw) { *err = "A condition (EQ, NE, B, NB, IDN, DIF, DF, NDF, ...) is expected here"; return SIZE_MAX; }
     for (size_t i = 0; i < p - ks; i++) kw[i] = (char)lower_((unsigned char)t[ks + i]);
     kw[p - ks] = 0;
+    skip_sep(t, len, &p);                         /* MACRO-11 writes ".IF EQ,expr": a comma may follow the condition */
 
     if (!strcmp(kw, "b") || !strcmp(kw, "nb")) {
         size_t as, ae;

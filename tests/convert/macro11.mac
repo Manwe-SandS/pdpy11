@@ -1,0 +1,43 @@
+	.TITLE	TEST
+	.ENABLE	LC
+	.GLOBL	TOTAL,START
+;	absolute data region: the labels become constants
+	.ASECT
+	.=3000
+V1::	.BLKW	1		;word
+V2:	.BLKB	1
+	.EVEN
+V3::	.BLKW	2
+	.=1000
+MODE=2
+FLAG=1
+	.MACRO	PUSHN,A
+	.IRP	X,<A>
+	MOV	X,-(SP)
+	.ENDM
+	.ENDM
+	.IF	EQ,MODE-2
+START:	PUSHN	<R1,R2>
+	.IFF
+	NOP
+	.ENDC
+	MOV	#V1,R0
+	MOV	#V3,R1
+	MOV	@R3,R0
+	MOV	(4)+,-(5)
+1$:	CMPB	#' ,(R0)+
+	CMPB	#',,@R1
+	CMPB	#'\,R2
+	BNE	1$
+	MOV	#1$,R5
+	.FLT4	1.0
+	.WORD	^F0.5,^F-1.0
+	.ASCII	/ab/<12>
+	.ASCIZ	/c/
+	.EVEN
+	.WORD	1$
+TOTAL:	NOP
+	.IF	DF,FLAG
+	CLR	R0
+	.ENDC
+	.END	START

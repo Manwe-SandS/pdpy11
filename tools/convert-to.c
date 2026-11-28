@@ -32,6 +32,16 @@
      - a label defined again gets a new name (NAME_2, NAME_3, ...); references below it use the newest name
      - 'AJ' (two characters closed by a quote) -> "AJ ;  'Y' -> 'Y
 
+   --from=macro11 (sources of MACRO-11, e.g. RT-11 MACRO)
+     - ".IF EQ,expr" with a comma, ".MACRO NAME,args", ".IRP/.REPT" blocks closed with .ENDM, and the operator order of
+       MACRO-11 (all binary operators are one level, left to right) are understood
+     - .GLOBL: the listed names that are defined in the file get "::" (labels) or "==" (constants); the directive is removed
+     - .TITLE .ENABLE .DSABL .IDENT .PAGE are removed, .SBTTL becomes a comment, @R3 -> (R3), (4)+ -> (R4)+, 'c -> "c"
+     - ^F1.5 -> octal word, .FLT4 x -> .word w0, w1, w2, w3 (18 significant digits, mantissa rounded to nearest)
+     - ".=expr" followed by labels with .BLKW/.BLKB/.EVEN (RAM variables of a ROM program) -> constants "NAME == PREV+n.",
+       the next ".=expr" -> ".link expr"
+     - local labels N$ -> N: (a reference is a bare number in a branch, "(N:)" elsewhere)
+
    Build: make convert-to */
 #include <stdio.h>
 #include <stdlib.h>
@@ -270,8 +280,12 @@ static bool parse_syn_decl(const char *l, size_t n, int *reg, size_t *ns, size_t
 
 static bool g_chars = true;                 /* rewrite 'c as "c" */
 static int g_src_turbo;                     /* dialect of the source text */
+static int g_macro11;                       /* --from=macro11 */
+
+static int g_src_macro11;                  /* MACRO-11: every binary operator is one level, left to right */
 
 static int op_prec(int op, int turbo) {
+    if (g_src_macro11 && turbo == g_src_turbo) return 1;
     switch (op) {
     case '|': return 1;
     case '^': return turbo ? 1 : 2;
@@ -482,6 +496,11 @@ static void fix_dollar(const char *t, size_t n, Buf *o) {
     }
 }
 
+/* a label that stands alone before a removed or expanded line */
+static void put_label(Buf *o, const char *l, size_t n) {
+    if (g_mode == M_PDPY11) fix_dollar(l, n, o); else buf_putn(o, l, n);
+}
+
 static void fix_radix(const char *t, size_t n, Buf *o);
 static void fix_run(const char *t, size_t n, Buf *o0) {
     Buf dl = {0};
@@ -648,7 +667,7 @@ static void fix_ascii(const char *l, size_t n, size_t from, Buf *o) {
             size_t j = i; int d = 0;
             while (j < n) { if (l[j] == '<') d++; else if (l[j] == '>' && --d == 0) { j++; break; } j++; }
             buf_putn(o, l + i, j - i); i = j;
-        } else if (c == '"' || c == '\'' || c == '/') {
+        } else if (c == '"' || c == '\'' || (c == '/' && !g_macro11)) {
             size_t j = i + 1;
             while (j < n && l[j] != c) j++;
             if (j < n) j++;
@@ -877,6 +896,446 @@ static bool micro_line(const char *l, size_t n, Buf *o, Buf *notes) {
 }
 
 
+/* ---- MACRO-11 sources (--from=macro11) ----
+   - ".IF EQ,expr", ".MACRO NAME,args", ".IRP ... .ENDM" and the operator order of MACRO-11 (all binary operators
+     are one level, left to right) are understood
+   - ".GLOBL a,b": the names that are defined in this file become shared (a:: , a == value); the directive is removed
+   - '.TITLE .ENABLE .DSABL .IDENT .PAGE' are removed, ".SBTTL text" becomes a comment
+   - character constants 'c -> "c" (also for a blank, a comma, a backslash), @R3 -> (R3), (4)+ -> (R4)+
+   - ^F1.5 -> the high word of the floating point constant, .FLT4 x -> .word w0,w1,w2,w3
+     (MACRO-11 keeps 18 significant digits of the decimal literal and rounds the 56-bit mantissa to nearest)
+   - .ASCII /text/<12> : any delimiter, including '/', is turned into double quotes */
+
+static SMap g_globl;                                  /* lower case names of .GLOBL */
+
+static bool m11_is_word(const char *l, size_t a, size_t b, const char *w) {
+    size_t k = strlen(w);
+    return b - a == k && strncasecmp(l + a, w, k) == 0;
+}
+
+/* collect the names of all .GLOBL lines */
+static void macro11_prescan(const char *text, size_t len) {
+    size_t p = 0;
+    while (p < len) {
+        const char *nl = memchr(text + p, '\n', len - p);
+        size_t le = nl ? (size_t)(nl - text) : len;
+        Words w = find_word(text + p, le - p);
+        if (w.we > w.ws && (word_is(text + p, w, ".globl") || word_is(text + p, w, ".global"))) {
+            size_t i = p + w.we;
+            while (i < le && text[i] != ';') {
+                while (i < le && (blank((unsigned char)text[i]) || text[i] == ',')) i++;
+                size_t s = i;
+                while (i < le && wc((unsigned char)text[i])) i++;
+                if (i > s && i - s < 96) { char lo[96]; lower_ascii_n(lo, text + s, i - s); *smap_slot(&g_globl, lo, i - s, NULL) = (void *)1; }
+                if (i == s) break;
+            }
+        }
+        p = nl ? le + 1 : len;
+    }
+}
+
+static bool m11_global(const char *s, size_t n) {
+    char lo[96];
+    if (n == 0 || n >= sizeof lo || !g_globl.cap) return false;
+    lower_ascii_n(lo, s, n);
+    return smap_get(&g_globl, lo, n) != NULL;
+}
+
+/* ---- floating point constants ---- */
+typedef struct { uint32_t w[24]; } Big;                 /* 768 bits, little endian limbs */
+static void big_set(Big *b, uint64_t v) { memset(b, 0, sizeof *b); b->w[0] = (uint32_t)v; b->w[1] = (uint32_t)(v >> 32); }
+static void big_mul_small(Big *b, uint32_t m) { uint64_t c = 0; for (int i = 0; i < 24; i++) { uint64_t x = (uint64_t)b->w[i] * m + c; b->w[i] = (uint32_t)x; c = x >> 32; } }
+static void big_shl(Big *b, int s) {
+    int ws = s / 32, bs = s % 32;
+    for (int i = 23; i >= 0; i--) {
+        uint32_t v = i - ws >= 0 ? b->w[i - ws] : 0;
+        uint32_t lo = (i - ws - 1 >= 0 && bs) ? b->w[i - ws - 1] >> (32 - bs) : 0;
+        b->w[i] = (bs ? v << bs : v) | lo;
+    }
+}
+static int big_cmp(const Big *a, const Big *b) { for (int i = 23; i >= 0; i--) if (a->w[i] != b->w[i]) return a->w[i] > b->w[i] ? 1 : -1; return 0; }
+static void big_sub(Big *a, const Big *b) { int64_t c = 0; for (int i = 0; i < 24; i++) { int64_t x = (int64_t)a->w[i] - b->w[i] + c; a->w[i] = (uint32_t)x; c = x < 0 ? -1 : 0; } }
+static int big_bits(const Big *a) { for (int i = 23; i >= 0; i--) if (a->w[i]) { int k = 31; while (!(a->w[i] >> k)) k--; return i * 32 + k + 1; } return 0; }
+
+/* text of a decimal literal -> nwords words (2 or 4) of a PDP-11 floating point number; false if it is not a number */
+static bool m11_float(const char *s, size_t n, int nwords, uint16_t *out) {
+    size_t i = 0;
+    bool neg = false;
+    if (i < n && (s[i] == '-' || s[i] == '+')) { neg = s[i] == '-'; i++; }
+    char dig[64]; int nd = 0; long exp10 = 0; bool seen_dot = false, any = false;
+    for (; i < n; i++) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            any = true;
+            if (nd == 0 && s[i] == '0') { if (seen_dot) exp10--; continue; }
+            if (nd < 18) { dig[nd++] = s[i]; if (seen_dot) exp10--; }
+            else if (!seen_dot) exp10++;                  /* a digit that is dropped (only the first 18 are kept) */
+        } else if (s[i] == '.' && !seen_dot) seen_dot = true;
+        else break;
+    }
+    if (!any) return false;
+    if (i < n && (s[i] == 'E' || s[i] == 'e')) {
+        i++;
+        bool en = false;
+        if (i < n && (s[i] == '-' || s[i] == '+')) { en = s[i] == '-'; i++; }
+        long ev = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ev = ev * 10 + (s[i++] - '0');
+        exp10 += en ? -ev : ev;
+    }
+    if (i != n) return false;
+    memset(out, 0, nwords * sizeof *out);
+    if (nd == 0) return true;
+    uint64_t D = 0;
+    for (int k = 0; k < nd; k++) D = D * 10 + (uint64_t)(dig[k] - '0');
+    Big A, B;
+    big_set(&A, D); big_set(&B, 1);
+    for (long k = 0; k < (exp10 > 0 ? exp10 : -exp10); k++) big_mul_small(exp10 > 0 ? &A : &B, 10);
+    int P = nwords * 16 - 8;                              /* mantissa bits including the hidden one: 24 or 56 */
+    int e = big_bits(&A) - big_bits(&B) + 1;              /* B*2^(e-1) <= A < B*2^e */
+    for (;;) {
+        Big T = B;
+        int sh = e - 1;
+        Big U = A;
+        if (sh >= 0) big_shl(&T, sh); else big_shl(&U, -sh);
+        if (big_cmp(&U, &T) < 0) e--; else break;
+    }
+    /* Q = floor(A * 2^(P+1-e) / B), P+1 bits */
+    Big X = A, Y = B;
+    int sh = P + 1 - e;
+    if (sh >= 0) big_shl(&X, sh); else big_shl(&Y, -sh);
+    uint64_t Q = 0;
+    for (int b = P; b >= 0; b--) {
+        Big T = Y;
+        big_shl(&T, b);
+        if (big_cmp(&X, &T) >= 0) { big_sub(&X, &T); Q |= (uint64_t)1 << b; }
+    }
+    uint64_t M = (Q >> 1) + (Q & 1);
+    if (M >> P) { M >>= 1; e++; }
+    uint64_t frac = M & (((uint64_t)1 << (P - 1)) - 1);
+    int ex = e + 128;
+    if (ex < 1 || ex > 255) return false;
+    uint64_t total = ((uint64_t)(neg ? 1 : 0) << (nwords * 16 - 1)) | ((uint64_t)ex << (nwords * 16 - 9)) | frac;
+    for (int k = 0; k < nwords; k++) out[k] = (uint16_t)(total >> (16 * (nwords - 1 - k)));
+    return true;
+}
+
+
+static bool m11_branch(const char *w, size_t n) {
+    static const char *const B[] = {"br", "bne", "beq", "bge", "blt", "bgt", "ble", "bpl", "bmi", "bhi", "blos", "bvc", "bvs", "bcc", "bcs",
+                                    "bhis", "blo", "sob", NULL};
+    char lo[8];
+    if (n == 0 || n >= sizeof lo) return false;
+    lower_ascii_n(lo, w, n); lo[n] = 0;
+    for (int k = 0; B[k]; k++) if (!strcmp(lo, B[k])) return true;
+    return false;
+}
+
+/* one operand piece (text between top-level commas). `target`: a branch target (a bare local number is allowed) */
+static void m11_piece(const char *s, size_t n, bool target, bool regs, Buf *o) {
+    size_t a = 0, b = n;
+    while (a < b && blank((unsigned char)s[a])) a++;
+    while (b > a && blank((unsigned char)s[b - 1])) b--;
+    buf_putn(o, s, a);
+    /* the whole operand is "N$": a bare number in a branch, "(N:)" elsewhere */
+    if (b - a >= 2 && s[b - 1] == '$') {
+        size_t k = a;
+        while (k < b - 1 && s[k] >= '0' && s[k] <= '9') k++;
+        if (k == b - 1) {
+            if (target) buf_putn(o, s + a, b - 1 - a); else { buf_putc(o, '('); buf_putn(o, s + a, b - 1 - a); buf_puts(o, ":)"); }
+            buf_putn(o, s + b, n - b);
+            return;
+        }
+    }
+    /* @R3 -> (R3) */
+    if (regs && b - a == 3 && s[a] == '@' && (((s[a + 1] | 32) == 'r' && s[a + 2] >= '0' && s[a + 2] <= '7')
+                                                || ((s[a + 1] | 32) == 's' && (s[a + 2] | 32) == 'p')
+                                                || ((s[a + 1] | 32) == 'p' && (s[a + 2] | 32) == 'c'))) {
+        buf_putc(o, '('); buf_putn(o, s + a + 1, 2); buf_putc(o, ')');
+        buf_putn(o, s + b, n - b);
+        return;
+    }
+    size_t i = a;
+    while (i < b) {
+        char c = s[i];
+        if (c == '\'' && i + 1 < b) {                                   /* 'c */
+            char ch = s[i + 1];
+            if (ch == '"') buf_puts(o, "'\"");
+            else if (ch == '\\') buf_puts(o, "\"\\\\\"");
+            else { buf_putc(o, '"'); buf_putc(o, ch); buf_putc(o, '"'); }
+            i += 2;
+        } else if (c == '^' && i + 1 < b && (s[i + 1] == 'F' || s[i + 1] == 'f')) {      /* ^F1.5 */
+            size_t j = i + 2;
+            while (j < b && (isdigit((unsigned char)s[j]) || s[j] == '.' || s[j] == 'E' || s[j] == 'e'
+                             || ((s[j] == '-' || s[j] == '+') && (j == i + 2 || s[j - 1] == 'E' || s[j - 1] == 'e')))) j++;
+            uint16_t w[2];
+            if (m11_float(s + i + 2, j - (i + 2), 2, w)) { buf_printf(o, "%o", (unsigned)w[0]); i = j; }
+            else { buf_putc(o, c); i++; }
+        } else if (regs && c == '(' && i + 2 < b + 0 && s[i + 1] >= '0' && s[i + 1] <= '7' && s[i + 2] == ')') {     /* (4) -> (R4) */
+            buf_puts(o, s[i + 1] == '6' ? "(SP)" : s[i + 1] == '7' ? "(PC)" : "(R");
+            if (s[i + 1] != '6' && s[i + 1] != '7') { buf_putc(o, s[i + 1]); buf_putc(o, ')'); }
+            i += 3;
+        } else if (isdigit((unsigned char)c) && (i == a || !wc((unsigned char)s[i - 1]))) {          /* a number, maybe N$ inside an expression */
+            size_t j = i;
+            while (j < b && isdigit((unsigned char)s[j])) j++;
+            if (j < b && s[j] == '$') { buf_putc(o, '('); buf_putn(o, s + i, j - i); buf_puts(o, ":)"); i = j + 1; }
+            else { buf_putn(o, s + i, j - i); i = j; }
+        } else { buf_putc(o, c); i++; }
+    }
+    buf_putn(o, s + b, n - b);
+}
+
+/* rewrite the operand list s[0..n) of an instruction or data directive */
+static void m11_operands(const char *s, size_t n, bool branch, bool regs, Buf *o) {
+    size_t i = 0, st = 0;
+    int depth = 0;
+    size_t pieces = 0;
+    for (size_t k = 0; k <= n; k++) {                                   /* count the pieces to know which is the last one */
+        if (k == n || (s[k] == ',' && depth == 0)) pieces++;
+        else if (s[k] == '\'' && k + 1 < n) k++;
+        else if (s[k] == '(' || s[k] == '<') depth++;
+        else if ((s[k] == ')' || s[k] == '>') && depth > 0) depth--;
+    }
+    depth = 0;
+    size_t idx = 0;
+    while (i <= n) {
+        if (i == n || (s[i] == ',' && depth == 0)) {
+            m11_piece(s + st, i - st, branch && idx + 1 == pieces, regs, o);
+            idx++;
+            if (i < n) buf_putc(o, ',');
+            st = i + 1; i++;
+            continue;
+        }
+        if (s[i] == '\'' && i + 1 < n) { i += 2; continue; }
+        if (s[i] == '(' || s[i] == '<') depth++;
+        else if ((s[i] == ')' || s[i] == '>') && depth > 0) depth--;
+        i++;
+    }
+}
+
+/* end of the code part of a line (the ';' of a comment, outside character constants and strings) */
+static size_t m11_code_end(const char *l, size_t i, size_t n, bool ascii) {
+    char delim = 0;
+    for (; i < n; i++) {
+        if (delim) { if (l[i] == delim) delim = 0; continue; }
+        if (ascii && (l[i] == '/' || l[i] == '\\' || l[i] == '|' || l[i] == '"')) { delim = l[i]; continue; }
+        if (ascii && l[i] == '<') { while (i < n && l[i] != '>') i++; continue; }
+        if (l[i] == '\'' && i + 1 < n) { i++; continue; }
+        if (l[i] == ';') return i;
+    }
+    return n;
+}
+
+
+/* ---- an absolute data region:  ".=2000" followed by labels with .BLKW/.BLKB/.EVEN  (the RAM variables of a program that
+   lives in ROM) -> every label becomes a constant: NAME == PREVIOUS+bytes.  The next ".=expr" ends the region and becomes
+   ".link expr".  A ".=" that is not followed by such lines is left as it was. */
+static int g_reg;                                   /* 0 none, 1 ".=" seen (pending), 2 inside the region */
+static char g_reg_prev[96], g_reg_base[160];
+static long g_reg_off, g_reg_total;
+static bool g_reg_known;
+static Buf g_reg_pending;
+
+static const char *const REMOVED[] = {".title", ".enable", ".enabl", ".dsabl", ".disable", ".ident", ".page", ".globl", ".global", ".asect", NULL};
+
+static bool m11_dot_assign(const char *l, size_t s, size_t n, size_t *vs) {
+    if (s >= n || l[s] != '.') return false;
+    size_t k = s + 1;
+    while (k < n && blank((unsigned char)l[k])) k++;
+    if (k >= n || l[k] != '=' || (k + 1 < n && l[k + 1] == '=')) return false;
+    *vs = k + 1;
+    return true;
+}
+
+static void m11_region_end(void) { g_reg = 0; g_reg_pending.len = 0; }
+
+/* returns true when the line was handled completely (output in o / notes) */
+static bool m11_region(const char *l, size_t n, Buf *o, Buf *notes) {
+    size_t i = 0;
+    char names[8][96]; size_t nl[8]; bool dbl[8]; int nn = 0;
+    for (;;) {                                                     /* labels */
+        while (i < n && blank((unsigned char)l[i])) i++;
+        size_t a = i;
+        while (i < n && wc((unsigned char)l[i])) i++;
+        if (i > a && i < n && l[i] == ':' && nn < 8 && i - a < 96) {
+            memcpy(names[nn], l + a, i - a); nl[nn] = i - a; i++;
+            dbl[nn] = i < n && l[i] == ':'; if (dbl[nn]) i++;
+            nn++;
+            continue;
+        }
+        i = a;
+        break;
+    }
+    size_t s = i;
+    if (s >= n || l[s] == ';') {                                   /* a comment or an empty line (labels alone are data) */
+        if (nn == 0) return false;
+    }
+    size_t vs;
+    size_t ce = m11_code_end(l, s, n, false);
+    if (nn == 0 && m11_dot_assign(l, s, ce, &vs)) {
+        if (g_reg == 2) {                                          /* the end of the region */
+            m11_region_end();
+            size_t e = ce;
+            while (e > vs && blank((unsigned char)l[e - 1])) e--;
+            while (vs < e && blank((unsigned char)l[vs])) vs++;
+            buf_puts(o, ".link\t"); buf_putn(o, l + vs, e - vs);
+            buf_putn(o, l + ce, n - ce);
+            return true;
+        }
+        if (g_reg == 0) {
+            long v; const char *err;
+            if (cond_eval(l + vs, ce - vs, &v, &err)) {
+                size_t e = ce;
+                while (e > vs && blank((unsigned char)l[e - 1])) e--;
+                while (vs < e && blank((unsigned char)l[vs])) vs++;
+                snprintf(g_reg_base, sizeof g_reg_base, "%.*s", (int)(e - vs < 150 ? e - vs : 150), l + vs);
+                g_reg = 1; g_reg_prev[0] = 0; g_reg_off = 0; g_reg_total = 0; g_reg_known = true;
+                g_reg_pending.len = 0;
+                buf_putn(&g_reg_pending, l, n);
+                return true;                                       /* nothing is written yet */
+            }
+        }
+    }
+    /* a data line? */
+    size_t we = s;
+    while (we < ce && wc((unsigned char)l[we])) we++;
+    for (int k = 0; REMOVED[k]; k++) if (nn == 0 && m11_is_word(l, s, we, REMOVED[k])) return false;     /* removed anyway: no news for the region */
+    if (nn == 0 && m11_is_word(l, s, we, ".sbttl")) return false;
+    if (nn == 0) {                                                  /* conditional assembly lines say nothing about the data */
+        static const char *const TRANSP[] = {".if", ".iff", ".ift", ".iftf", ".endc", ".iif", ".ntype", ".error", ".mcall", NULL};
+        for (int k = 0; TRANSP[k]; k++) if (m11_is_word(l, s, we, TRANSP[k])) return false;
+    }
+    bool lbl_only = s >= ce;
+    bool blk = !lbl_only && (m11_is_word(l, s, we, ".blkw") || m11_is_word(l, s, we, ".blkb"));
+    bool even = !lbl_only && m11_is_word(l, s, we, ".even");
+    if (g_reg >= 1 && (lbl_only || blk || even)) {
+        long cnt = 0;
+        if (blk) {
+            const char *err;
+            size_t e = ce;
+            while (we < e && blank((unsigned char)l[we])) we++;
+            if (we >= e) cnt = 1;
+            else if (!cond_eval(l + we, e - we, &cnt, &err) || cnt < 0) goto not_data;
+            if (m11_is_word(l, s, s + 5, ".blkw")) cnt *= 2;
+        }
+        g_reg = 2;
+        for (int k = 0; k < nn; k++) {
+            Buf *dst = (k == nn - 1) ? o : notes;
+            const char *op = (dbl[k] || m11_global(names[k], nl[k])) ? "==" : "=";
+            buf_putn(dst, names[k], nl[k]);
+            buf_printf(dst, " %s\t", op);
+            if (g_reg_prev[0] == 0) buf_puts(dst, g_reg_base);
+            else if (g_reg_off == 0) buf_puts(dst, g_reg_prev);
+            else buf_printf(dst, "%s+%ld.", g_reg_prev, g_reg_off);
+            if (dst == o) { size_t c = ce; if (c < n) { buf_putn(o, l + c, n - c); } }
+            else buf_putc(dst, '\n');
+            memcpy(g_reg_prev, names[k], nl[k]); g_reg_prev[nl[k]] = 0; g_reg_off = 0;
+        }
+        if (blk) { g_reg_off += cnt; g_reg_total += cnt; }
+        if (even) { if (g_reg_total & 1) { g_reg_off++; g_reg_total++; } }
+        if (nn == 0 && (blk || even)) {                            /* the directive itself leaves only its comment */
+            size_t c = ce;
+            if (c < n) buf_putn(o, l + c, n - c);
+        }
+        return true;
+    }
+not_data:
+    if (g_reg == 1 && g_reg_pending.len) { buf_putn(notes, g_reg_pending.p, g_reg_pending.len); buf_putc(notes, '\n'); }
+    m11_region_end();
+    return false;
+}
+
+static bool macro11_line(const char *l, size_t n, Buf *o, Buf *notes) {
+    size_t i = 0;
+    bool noted = false;
+    if (m11_region(l, n, o, notes)) return false;
+    for (;;) {                                                           /* labels */
+        size_t s0 = i;
+        while (i < n && blank((unsigned char)l[i])) i++;
+        size_t a = i;
+        if (i < n && !(isalnum((unsigned char)l[i]) || l[i] == '$' || l[i] == '.' || l[i] == '_')) { buf_putn(o, l + s0, a - s0); break; }
+        while (i < n && wc((unsigned char)l[i])) i++;
+        if (i > a && i < n && l[i] == ':') {
+            size_t len = i - a;
+            bool dbl = i + 1 < n && l[i + 1] == ':';
+            buf_putn(o, l + s0, a - s0);
+            if (len >= 2 && l[a + len - 1] == '$' && isdigit((unsigned char)l[a]) && !dbl) {          /* 12$: -> 12: */
+                bool dig = true;
+                for (size_t k = a; k < a + len - 1; k++) if (!isdigit((unsigned char)l[k])) dig = false;
+                if (dig) { buf_putn(o, l + a, len - 1); buf_putc(o, ':'); i++; if (i < n && !blank((unsigned char)l[i]) && l[i] != ';') buf_putc(o, '\t'); continue; }
+            }
+            buf_putn(o, l + a, len);
+            if (dbl) { buf_puts(o, "::"); i += 2; }
+            else { buf_puts(o, m11_global(l + a, len) ? "::" : ":"); i++; }
+            if (i < n && !blank((unsigned char)l[i]) && l[i] != ';') buf_putc(o, '\t');
+            continue;
+        }
+        i = a; buf_putn(o, l + s0, a - s0);
+        break;
+    }
+    if (i >= n || l[i] == ';') { buf_putn(o, l + i, n - i); return noted; }
+    size_t ce = m11_code_end(l, i, n, false);
+    /* assignment  NAME=expr / NAME==expr  or  .=expr */
+    {
+        size_t k = i;
+        while (k < n && wc((unsigned char)l[k])) k++;
+        size_t ke = k;
+        while (k < n && blank((unsigned char)l[k])) k++;
+        if (ke > i && k < n && l[k] == '=') {
+            bool two = k + 1 < n && l[k + 1] == '=';
+            buf_putn(o, l + i, ke - i);
+            buf_putn(o, l + ke, k - ke);
+            buf_puts(o, (two || m11_global(l + i, ke - i)) ? "==" : "=");
+            size_t v = k + (two ? 2 : 1);
+            size_t ve = m11_code_end(l, v, n, false);
+            m11_operands(l + v, ve - v, false, true, o);
+            buf_putn(o, l + ve, n - ve);
+            return noted;
+        }
+    }
+    size_t ws = i, we = i;
+    while (we < n && wc((unsigned char)l[we])) we++;
+    size_t wl = we - ws;
+    if (wl == 0) { buf_putn(o, l + i, n - i); return noted; }
+    for (int k = 0; REMOVED[k]; k++) if (m11_is_word(l, ws, we, REMOVED[k])) {
+        size_t e = n;
+        while (e > ws && blank((unsigned char)l[e - 1])) e--;
+        buf_puts(o, "; removed (not needed in PDPy11): ");
+        buf_putn(o, l + ws, e - ws);
+        return noted;
+    }
+    if (m11_is_word(l, ws, we, ".sbttl")) {
+        size_t a = we;
+        while (a < n && blank((unsigned char)l[a])) a++;
+        buf_puts(o, "; ");
+        buf_putn(o, l + a, n - a);
+        return noted;
+    }
+    if (m11_is_word(l, ws, we, ".flt4")) {
+        size_t a = we;
+        while (a < n && blank((unsigned char)l[a])) a++;
+        size_t e = a;
+        while (e < n && l[e] != ';' && !blank((unsigned char)l[e])) e++;
+        uint16_t w[4];
+        if (m11_float(l + a, e - a, 4, w)) {
+            buf_printf(o, ".word\t%o, %o, %o, %o\t; %.*s", (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (int)(e - a), l + a);
+            size_t c = e;
+            while (c < n && blank((unsigned char)l[c])) c++;
+            if (c < n && l[c] == ';') { buf_puts(o, "  "); buf_putn(o, l + c + 1, n - c - 1); }
+            return true;
+        }
+    }
+    bool ascii = m11_is_word(l, ws, we, ".ascii") || m11_is_word(l, ws, we, ".asciz");
+    if (ascii) { buf_putn(o, l + i, n - i); return noted; }
+    bool data = m11_is_word(l, ws, we, ".word") || m11_is_word(l, ws, we, ".byte") || m11_is_word(l, ws, we, ".blkw") || m11_is_word(l, ws, we, ".blkb");
+    bool insn = insn_operands(l + ws, wl) >= 0;
+    if (!data && !insn) { buf_putn(o, l + i, n - i); return noted; }
+    buf_putn(o, l + ws, wl);
+    ce = m11_code_end(l, we, n, false);
+    m11_operands(l + we, ce - we, insn && m11_branch(l + ws, wl), insn, o);
+    buf_putn(o, l + ce, n - ce);
+    return noted;
+}
+
+
 static void emit_comment(Buf *out, const char *s, size_t n) {
     buf_puts(out, g_mode == M_TURBO ? "// " : "; ");
     buf_putn(out, s, n);
@@ -916,9 +1375,9 @@ static void process(const char *text, size_t len, const char *path, int depth, B
         size_t le = nl ? (size_t)(nl - text) : len;
         const char *l = text + p;
         size_t n = le - p;
-        if (g_micro && !in_block && active) {
+        if ((g_micro || g_macro11) && !in_block && active) {
             Buf mo = {0}, notes = {0};
-            bool noted = micro_line(l, n, &mo, &notes);
+            bool noted = g_macro11 ? macro11_line(l, n, &mo, &notes) : micro_line(l, n, &mo, &notes);
             if (notes.len) buf_putn(out, notes.p, notes.len);
             if (noted) {
                 size_t a = 0, b = n;
@@ -977,7 +1436,7 @@ static void process(const char *text, size_t len, const char *path, int depth, B
                 while (e < le && blank(text[e])) e++;
                 if (e < le && text[e] == ',') e++;
                 if (r) {
-                    if (w.lab_end) { buf_putn(out, l, w.lab_end); buf_putc(out, '\n'); }
+                    if (w.lab_end) { put_label(out, l, w.lab_end); buf_putc(out, '\n'); }
                     Buf tail = {0};
                     buf_putn(&tail, text + e, le - e);
                     buf_putc(&tail, '\n');
@@ -995,7 +1454,7 @@ static void process(const char *text, size_t len, const char *path, int depth, B
                 if (rv != 2 && rv != 8 && rv != 10 && rv != 16) { fprintf(stderr, "%s:%d: error: the radix must be 2, 8, 10 or 16\n", path, lineno); exit(1); }
                 cond_set_radix((int)rv);
                 if (g_mode == M_TURBO) {                    /* Turbo8 has no .radix: the numbers are rewritten instead */
-                    if (w.lab_end) { buf_putn(out, l, w.lab_end); buf_putc(out, '\n'); }
+                    if (w.lab_end) { put_label(out, l, w.lab_end); buf_putc(out, '\n'); }
                     size_t b = n;
                     while (b > w.ws && blank(l[b - 1])) b--;
                     buf_puts(out, "// ");
@@ -1094,7 +1553,7 @@ static void process(const char *text, size_t len, const char *path, int depth, B
                     }
                     free(args.a);
                 }
-                if (w.lab_end) { buf_putn(out, l, w.lab_end); buf_putc(out, '\n'); }
+                if (w.lab_end) { put_label(out, l, w.lab_end); buf_putc(out, '\n'); }
                 size_t cl = n - w.ws;
                 while (cl && blank((unsigned char)l[w.ws + cl - 1])) cl--;
                 emit_comment(out, l + w.ws, cl);
@@ -1143,21 +1602,21 @@ static void process(const char *text, size_t len, const char *path, int depth, B
                 exit(1);
             }
             PVec args = {0};
-            size_t endp = macro_collect_args(text, len, p + w.we, &args);
+            size_t endp = macro_collect_args(l, n, w.we, &args);           /* l is the (possibly rewritten) line */
             if (args.n > macro_ndummies(m)) {
                 fprintf(stderr, "%s:%d: error: macro '%s' takes %zu argument(s), %zu given\n", path, lineno,
                         macro_name(m), macro_ndummies(m), args.n);
                 exit(1);
             }
-            if (w.lab_end) { buf_putn(out, l, w.lab_end); buf_putc(out, '\n'); }
-            size_t cl = endp - (p + w.ws);
+            if (w.lab_end) { put_label(out, l, w.lab_end); buf_putc(out, '\n'); }
+            size_t cl = endp - w.ws;
             while (cl && blank((unsigned char)l[w.ws + cl - 1])) cl--;
             buf_puts(out, g_mode == M_TURBO ? "// " : "; ");
             buf_putn(out, l + w.ws, cl);
             /* a trailing comment of the call line stays on the comment line */
             size_t q = endp;
-            while (q < le && blank(text[q])) q++;
-            if (q < le) { bool ib = false; Buf t = {0}; convert_line(text + q, le - q, &ib, &t); buf_putc(out, '\t'); buf_putn(out, t.p, t.len); buf_free(&t); }
+            while (q < n && blank((unsigned char)l[q])) q++;
+            if (q < n) { bool ib = false; Buf t = {0}; convert_line(l + q, n - q, &ib, &t); buf_putc(out, '\t'); buf_putn(out, t.p, t.len); buf_free(&t); }
             buf_putc(out, '\n');
             size_t xl;
             char *x = macro_expand(m, &args, &xl);
@@ -1182,6 +1641,7 @@ static void process(const char *text, size_t len, const char *path, int depth, B
             }
             size_t ilen;
             char *itext = depth < MAX_DEPTH ? read_all(full, &ilen) : NULL;
+            if (itext && g_macro11) macro11_prescan(itext, ilen);
             if (itext) {
                 Buf ib = {0};
                 process(itext, ilen, full, depth + 1, &ib, false);
@@ -1189,7 +1649,7 @@ static void process(const char *text, size_t len, const char *path, int depth, B
                 buf_free(&ib);
                 free(itext);
                 if (!code) {                           /* a pure macro library: nothing is left to include */
-                    if (w.lab_end) { buf_putn(out, l, w.lab_end); buf_putc(out, '\n'); }
+                    if (w.lab_end) { put_label(out, l, w.lab_end); buf_putc(out, '\n'); }
                     emit_comment(out, l + w.ws, n - w.ws);
                     goto next;
                 }
@@ -1293,7 +1753,7 @@ int main(int argc, char **argv) {
         else ac = 99;
     }
     if (ac != 2) {
-        fprintf(stderr, "usage: convert-to [--from=pdpy11|turbo|micro11] pdpy11|turbo file\n"
+        fprintf(stderr, "usage: convert-to [--from=pdpy11|turbo|micro11|macro11] pdpy11|turbo file\n"
                         "  writes file.pdpy11 or file.turbo next to the source\n"
                         "  --from tells which assembler the source was written for (it decides how operator\n"
                         "  precedence is converted); by default it is the other one than the target\n");
@@ -1311,12 +1771,15 @@ int main(int argc, char **argv) {
     else { fprintf(stderr, "convert-to: unknown key '%s' (expected pdpy11 or turbo)\n", argv[1]); return 2; }
 
     g_micro = from && strcasecmp(from, "micro11") == 0;
-    g_src_turbo = g_micro ? 0 : from ? (strcasecmp(from, "turbo") == 0) : (g_mode == M_PDPY11);
+    g_macro11 = from && strcasecmp(from, "macro11") == 0;
+    g_src_macro11 = g_macro11;
+    g_src_turbo = (g_micro || g_macro11) ? 0 : from ? (strcasecmp(from, "turbo") == 0) : (g_mode == M_PDPY11);
     size_t len;
     char *text = read_all(argv[2], &len);
     if (!text) { fprintf(stderr, "convert-to: cannot read '%s'\n", argv[2]); return 1; }
     while (len > 0 && text[len - 1] == 0) len--;       /* zero padding at the end of an RT-11 file */
     macro_init_builtin();
+    if (g_macro11) macro11_prescan(text, len);
     Buf out = {0};
     process(text, len, argv[2], 0, &out, true);
     if (g_mode == M_TURBO && !g_saw_end) {             /* Turbo8 insists on .END */
